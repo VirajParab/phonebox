@@ -1,4 +1,4 @@
-import { $, API, BROWSER, D, degText, pcDeg, curPage, pages, PANEL_HEADERS, PREVIEW, LOCALE, Q_STYLE, agentClock, ago, api, bridge, cfg, cfgVersion, configMark, configReadSince, localWriteStored, loadConfig, noteFrameTouch, frameSwipe, color, cssVar, rulesPaused, toggleRulesPause, fillIcon, fmtDur, fmtHM, fmtMem, fmtReset, gotoPageRef, gpuMem, gpusOf, h, en, haptic, icon, openSheet, paceInfo, pad, pairedPcs, quotaProviders, r1, shortDur, shortGpu, store, switchPc, t, tick, toast, transport, emo, labelled, rich, tp, tpv, quotaText } from '../main.js';
+import { $, API, BROWSER, D, degText, pcDeg, curPage, pages, PANEL_HEADERS, PREVIEW, LOCALE, Q_STYLE, agentClock, ago, api, bridge, cfg, cfgVersion, configMark, configReadSince, localWriteStored, loadConfig, noteFrameTouch, frameSwipe, color, cssVar, rulesPaused, toggleRulesPause, fillIcon, fmtDur, fmtHM, fmtMem, fmtReset, gotoPageRef, gpuMem, gpusOf, h, en, haptic, icon, openSheet, paceInfo, pad, pairedPcs, quotaProviders, r1, refreshFleet, shortDur, shortGpu, store, switchPc, t, tick, toast, toggleDashboardPc, transport, emo, labelled, rich, tp, tpv, quotaText } from '../main.js';
 import { W } from '../registry.js';
 import { canKillAnywhere, dialEl, emptyHider, every } from './helpers.js';
 import { sameOriginFrame } from '../browser.js';
@@ -2498,9 +2498,9 @@ W.battery = {
 };
 
 // The computers this phone is paired with, one tap to switch (as in the page overview). A USB cable always wins, so
-// the buttons wait while one is plugged in.
+// the buttons wait while one is plugged in. Long-press (or the Fleet chip in the overview) toggles dashboard membership.
 W.pcswitch = {
-  needs: ['state'],
+  needs: ['state', 'fleet'],
   create(box, { o }) {
     const row = h('div', 'pcs-row'), sub = h('div', 'pcs-sub');
     box.append(o.title === '' ? '' : h('div', 'w-title', o.title || en('Computers')), row, sub);
@@ -2517,12 +2517,116 @@ W.pcswitch = {
         return;
       }
       row.replaceChildren(...pcs.map((pc) => {
-        const b = h('button', 'ov-pc' + (pc.active && !usb ? ' on' : ''), icon('monitor', 'm'), pc.name || t('panel.computer'));
+        const b = h('button', 'ov-pc' + (pc.active && !usb ? ' on' : '') + (pc.dashboard ? ' dash' : ''),
+          pc.icon ? emo(pc.icon, 'm') : icon('monitor', 'm'), pc.name || t('panel.computer'));
         b.disabled = usb;
-        b.addEventListener('click', (e) => { e.stopPropagation(); switchPc(pc); });
+        let hold = 0, held = false;
+        if (bridge?.setDashboardPc && !usb) {
+          b.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0) return;
+            held = false;
+            clearTimeout(hold);
+            hold = setTimeout(() => { held = true; haptic(); toggleDashboardPc(pc); }, 550);
+          });
+          for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+            b.addEventListener(ev, () => clearTimeout(hold));
+          }
+        }
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (held) { held = false; return; }
+          switchPc(pc);
+        });
         return b;
       }));
-      sub.textContent = usb ? tp('USB cable connected: the panel uses that computer') : '';
+      sub.textContent = usb ? tp('USB cable connected: the panel uses that computer')
+        : tp('Tap to switch · hold to show on the fleet dashboard');
+    };
+    render();
+    return { update: render };
+  },
+};
+
+function fleetPct(used, total) {
+  if (used == null || total == null || !(total > 0)) return null;
+  return Math.round((used / total) * 100);
+}
+
+function fleetStatsLine(row) {
+  const bits = [];
+  if (row.cpu != null && !Number.isNaN(row.cpu)) bits.push(h('span', null, 'CPU ', h('b', null, Math.round(row.cpu) + '%')));
+  const ram = fleetPct(row.ramUsedGb, row.ramTotalGb);
+  if (ram != null) bits.push(h('span', null, 'RAM ', h('b', null, ram + '%')));
+  return bits.length ? h('div', 'fleet-stats', ...bits) : h('div', 'fleet-meta', row.online ? tp('Connected') : tp('Offline'));
+}
+
+/** Live cards for every computer on the multi-PC dashboard (Mac + Linux together). */
+W.pcfleet = {
+  needs: ['fleet', 'state'],
+  create(box, { o }) {
+    box.classList.add('w-pcfleet');
+    const grid = h('div', 'fleet-grid');
+    box.append(o.title === '' ? '' : h('div', 'w-title', o.title || en('Fleet')), grid);
+    let shown = '';
+    const render = () => {
+      refreshFleet();
+      const pcs = pairedPcs().filter((p) => p.dashboard);
+      const key = JSON.stringify([pcs, D.fleet, !!bridge]);
+      if (key === shown) return;
+      shown = key;
+      if (!bridge) { grid.replaceChildren(h('div', 'empty', tp('Only on the phone'))); return; }
+      if (!pcs.length) {
+        grid.replaceChildren(h('div', 'empty', tp('Add computers to the fleet from the page overview')));
+        return;
+      }
+      grid.replaceChildren(...pcs.map((pc) => {
+        const snap = D.fleet[pc.id] || {};
+        const online = snap.online === true || pc.online === true;
+        const row = { ...pc, ...snap, online };
+        const card = h('button', 'fleet-card' + (pc.active ? ' on' : '') + (online ? '' : ' off'),
+          h('div', 'fleet-name', pc.icon ? emo(pc.icon, 'm') : icon('monitor', 'm'), ' ', pc.name || t('panel.computer')),
+          h('div', 'fleet-meta', online ? (pc.active ? tp('Primary panel') : tp('On dashboard')) : tp('Offline')),
+          fleetStatsLine(row));
+        card.addEventListener('click', (e) => { e.stopPropagation(); haptic(); switchPc(pc); });
+        return card;
+      }));
+    };
+    render();
+    return { update: render };
+  },
+};
+
+/** Metrics for one paired computer by id or name (options.computer). */
+W.pcremote = {
+  needs: ['fleet', 'state'],
+  create(box, { o }) {
+    box.classList.add('w-pcremote');
+    const body = h('div', 'fleet-grid');
+    box.append(o.title === '' ? '' : h('div', 'w-title', o.title || en('Remote PC')), body);
+    let shown = '';
+    const match = () => {
+      const want = String(o.computer || '').trim().toLowerCase();
+      const pcs = pairedPcs();
+      if (!want) return pcs.find((p) => p.dashboard && !p.active) || pcs.find((p) => p.dashboard) || pcs[0];
+      return pcs.find((p) => p.id.toLowerCase() === want || (p.name || '').toLowerCase() === want);
+    };
+    const render = () => {
+      refreshFleet();
+      const pc = match();
+      const snap = pc ? (D.fleet[pc.id] || {}) : null;
+      const key = JSON.stringify([pc, snap, !!bridge, o.computer]);
+      if (key === shown) return;
+      shown = key;
+      if (!bridge) { body.replaceChildren(h('div', 'empty', tp('Only on the phone'))); return; }
+      if (!pc) { body.replaceChildren(h('div', 'empty', tp('No matching paired computer'))); return; }
+      const online = snap?.online === true || pc.online === true;
+      const row = { ...pc, ...snap, online };
+      const card = h('button', 'fleet-card' + (pc.active ? ' on' : '') + (online ? '' : ' off'),
+        h('div', 'fleet-name', pc.icon ? emo(pc.icon, 'm') : icon('monitor', 'm'), ' ', pc.name || t('panel.computer')),
+        h('div', 'fleet-meta', online ? (pc.active ? tp('Primary panel') : tp('On dashboard')) : tp('Offline')),
+        fleetStatsLine(row));
+      card.addEventListener('click', (e) => { e.stopPropagation(); haptic(); switchPc(pc); });
+      body.replaceChildren(card);
     };
     render();
     return { update: render };

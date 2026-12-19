@@ -913,7 +913,12 @@ class MainActivity : Activity(), SensorEventListener {
         val path = req.url.encodedPath!!.removePrefix("/agent")
         val query = req.url.encodedQuery?.let { "?$it" } ?: ""
         val wait = req.requestHeaders.entries.firstOrNull { it.key.equals(TIMEOUT_HEADER, ignoreCase = true) }?.value
-        val r = link.request(req.method, path + query, AgentLink.panelReadTimeout(wait, path + query))
+        val timeout = AgentLink.panelReadTimeout(wait, path + query)
+        // Multi-PC dashboard: X-PhoneBox-Computer routes a read to another paired agent (allowlisted paths only).
+        val computer = req.requestHeaders.entries.firstOrNull { it.key.equals(FleetRemote.COMPUTER_HEADER, ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }
+        val r = if (computer != null) link.requestTo(computer, req.method, path + query, readTimeoutMs = timeout)
+            else link.request(req.method, path + query, timeout)
         if (r.code < 400) markHostAnswer()
         val ct = r.contentType ?: "application/octet-stream"
         val mime = ct.substringBefore(';').trim()
@@ -1119,6 +1124,7 @@ class MainActivity : Activity(), SensorEventListener {
         web.evaluateJavascript("window.onAppPause && window.onAppPause(false)", null) // the panel catches up at once
         notifySystemTheme(web) // the phone's light/dark setting may have changed meanwhile
         link.searchesAutomatically = true // the automatic Wi-Fi search runs from here only, while the panel is on screen
+        link.pollsFleet = true // multi-PC dashboard health for paired Mac/Linux agents
         stream.start()
         // the phone's own music for the Now playing widget: told about every change while the panel is on screen, and
         // handed what is playing now (the page also asks once when it starts)
@@ -1152,6 +1158,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
         cancelHaVoiceRequests()
         link.searchesAutomatically = false
+        link.pollsFleet = false
         PhoneMediaMonitor.onChange = null
         dictation.cancel(0) // the microphone is never left open behind another app or a dark screen
         if (haVoiceTtsLazy.isInitialized()) haVoiceTts.stop()
@@ -1860,9 +1867,17 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
 
-        /** The computers this phone is paired with (for switching over Wi-Fi). */
+        /** The computers this phone is paired with (for switching over Wi-Fi and the multi-PC dashboard). */
         @JavascriptInterface
         fun pcs(key: String): String = if (ok(key)) link.pcsJson() else "[]"
+
+        /** Last fleet health snapshots for dashboard widgets: { id: { online, cpu, … } }. */
+        @JavascriptInterface
+        fun fleet(key: String): String = if (ok(key)) link.fleetJson() else "{}"
+
+        /** Includes or removes a paired computer from the live multi-PC dashboard. */
+        @JavascriptInterface
+        fun setDashboardPc(key: String, id: String, on: Boolean): Boolean = ok(key) && link.setDashboard(id, on)
 
         /** Sets the icon and colour this phone shows for a paired computer; empty values go back to the default. */
         @JavascriptInterface

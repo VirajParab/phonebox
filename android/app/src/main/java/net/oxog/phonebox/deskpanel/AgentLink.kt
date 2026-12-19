@@ -16,7 +16,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
@@ -34,6 +37,8 @@ import javax.net.ssl.X509TrustManager
  *
  * The phone remembers every computer it was paired with; one is active over Wi-Fi (the one last plugged in, or the one
  * picked in the panel's page overview). A USB cable always wins: the plugged-in computer is used and becomes active.
+ * A separate dashboard set (up to [FleetRemote.MAX_DASHBOARD]) is polled for live stats so Mac and Linux can appear
+ * together on fleet widgets without switching the primary panel PC.
  */
 class AgentLink(private val context: Context, private val onConnectedRouteChanged: () -> Unit = {}) {
 
@@ -83,6 +88,13 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
 
     @Volatile private var pcs: List<Pc> = loadPcs()
     @Volatile private var activeId: String? = prefs.getString("active", null)
+    @Volatile private var dashboardIds: List<String> = loadDashboardIds()
+
+    /** Last /api/state snapshot per computer id for fleet widgets (cpu, ram, online). */
+    private val health = ConcurrentHashMap<String, Health>()
+
+    data class Health(val online: Boolean, val cpu: Double? = null, val ramUsedGb: Double? = null, val ramTotalGb: Double? = null,
+                      val host: String? = null, val atMs: Long = System.currentTimeMillis())
 
     private fun loadPcs(): List<Pc> {
         // 0.6.x stored a single pairing in plain keys; move it into the list
@@ -119,24 +131,93 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
         gone.forEach {
             edit.remove(manualKey(it)).remove(foundKey(it)).remove(lookKey(it))
             preferredHosts.forget(it)
+            health.remove(it)
         }
+        // keep dashboard membership in sync with the paired list (and include a newly paired PC when under the cap)
+        val dash = FleetRemote.normalizeDashboard(list.map { it.id },
+            if (prefs.contains(FleetRemote.DASHBOARD_PREFS_KEY)) dashboardIds else null)
+        dashboardIds = dash
+        edit.putString(FleetRemote.DASHBOARD_PREFS_KEY, JSONArray(dash).toString())
         edit.apply()
         if (previous != activePc()?.id) onConnectedRouteChanged()
     }
 
+    private fun loadDashboardIds(): List<String> {
+        val paired = pcs.map { it.id }
+        if (!prefs.contains(FleetRemote.DASHBOARD_PREFS_KEY)) return FleetRemote.normalizeDashboard(paired, null)
+        return try {
+            val a = JSONArray(prefs.getString(FleetRemote.DASHBOARD_PREFS_KEY, "[]"))
+            val stored = (0 until a.length()).mapNotNull { a.optString(it, null)?.takeIf { id -> id.isNotEmpty() } }
+            FleetRemote.normalizeDashboard(paired, stored)
+        } catch (_: Exception) {
+            FleetRemote.normalizeDashboard(paired, null)
+        }
+    }
+
+    private fun persistDashboard(ids: List<String>) {
+        dashboardIds = ids
+        prefs.edit().putString(FleetRemote.DASHBOARD_PREFS_KEY, JSONArray(ids).toString()).apply()
+    }
+
+    /** Includes or removes computer [id] from the live dashboard set. False when that computer is not paired. */
+    fun setDashboard(id: String, on: Boolean): Boolean = synchronized(pcsLock) {
+        if (closed || pcs.none { it.id == id }) return false
+        persistDashboard(FleetRemote.toggleDashboard(pcs.map { it.id }, dashboardIds, id, on))
+        return true
+    }
+
+    /** Replaces the dashboard set with [ids] (paired only, capped). */
+    fun setDashboards(ids: Collection<String>): Boolean = synchronized(pcsLock) {
+        if (closed) return false
+        persistDashboard(FleetRemote.normalizeDashboard(pcs.map { it.id }, ids))
+        return true
+    }
+
+    fun dashboardIds(): List<String> = dashboardIds
+
+    fun healthOf(id: String): Health? = health[id]
+
     internal fun activePc(): Pc? = pcs.firstOrNull { it.id == activeId } ?: pcs.firstOrNull()
+    internal fun pcById(id: String): Pc? = pcs.firstOrNull { it.id == id }
     internal fun getPinnedFactory(pin: String): SSLSocketFactory = pinnedFactory(pin)
 
-    /** The paired computers for the panel: [{"id", "name", "active"}], with "icon" and "color" when set on this phone. */
+    /**
+     * The paired computers for the panel: id, name, active (primary), dashboard (fleet membership), optional look,
+     * and last health (online, cpu, ram) when the fleet poller has a reading.
+     */
     fun pcsJson(): String {
         val active = activePc()?.id
+        val dash = dashboardIds.toSet()
         return JSONArray().apply {
             pcs.forEach { pc ->
                 val o = JSONObject().put("id", pc.id).put("name", pc.name).put("active", pc.id == active)
+                    .put("dashboard", pc.id in dash)
                 look(pc.id)?.let { l -> lookIcon(l.optString("icon"))?.let { o.put("icon", it) }; lookColor(l.optString("color"))?.let { o.put("color", it) } }
+                health[pc.id]?.let { h ->
+                    o.put("online", h.online)
+                    h.cpu?.let { o.put("cpu", it) }
+                    h.ramUsedGb?.let { o.put("ramUsedGb", it) }
+                    h.ramTotalGb?.let { o.put("ramTotalGb", it) }
+                    h.host?.let { o.put("host", it) }
+                }
                 put(o)
             }
         }.toString()
+    }
+
+    /** Compact fleet snapshots for the panel: { id: { online, cpu, ramUsedGb, ramTotalGb, host } }. */
+    fun fleetJson(): String {
+        val o = JSONObject()
+        for (id in dashboardIds) {
+            val h = health[id] ?: continue
+            val row = JSONObject().put("online", h.online)
+            h.cpu?.let { row.put("cpu", it) }
+            h.ramUsedGb?.let { row.put("ramUsedGb", it) }
+            h.ramTotalGb?.let { row.put("ramTotalGb", it) }
+            h.host?.let { row.put("host", it) }
+            o.put(id, row)
+        }
+        return o.toString()
     }
 
     // ---------------------------------------------------------------- the icon and colour set on this phone (#340)
@@ -182,6 +263,7 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
         savePcs(rest, if (activeId == id) rest.firstOrNull()?.id else activeId)
         // also when this instance's list no longer had it (another instance forgot it first)
         prefs.edit().remove(manualKey(id)).remove(foundKey(id)).remove(lookKey(id)).apply()
+        health.remove(id)
         trackpadSocket.close()
     }
 
@@ -391,10 +473,61 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
         }.getOrDefault("")
     }
     private val background = Executors.newSingleThreadExecutor()
+    private val fleetScheduler = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var fleetTask: ScheduledFuture<*>? = null
+    /**
+     * True only for the panel's AgentLink while the panel is on screen. Starts the fleet health poller for dashboard
+     * computers; clipboard and notification AgentLinks leave it off. Declared after [fleetScheduler] so the first
+     * assignment does not touch an uninitialized executor.
+     */
+    @Volatile var pollsFleet = false
+        set(value) {
+            field = value
+            syncFleetPoller()
+        }
     @Volatile private var lastPair = 0L
     private val preferredHosts = PreferredWifiHosts()
     @Volatile private var factory: Pair<String, SSLSocketFactory>? = null
     @Volatile private var usbFactory: Pair<String, SSLSocketFactory>? = null // its own: the USB agent's pin may differ from the Wi-Fi PC's
+
+    private fun syncFleetPoller() {
+        fleetTask?.cancel(false)
+        fleetTask = null
+        if (!pollsFleet || closed) return
+        fleetTask = fleetScheduler.scheduleWithFixedDelay({
+            if (!pollsFleet || closed) return@scheduleWithFixedDelay
+            pollFleetHealth()
+        }, 0, FLEET_POLL_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** GET /api/state for each dashboard computer and store cpu/ram/online for fleet widgets. */
+    internal fun pollFleetHealth() {
+        val targets = synchronized(pcsLock) { dashboardIds.mapNotNull { id -> pcs.firstOrNull { it.id == id } } }
+        for (pc in targets) {
+            if (closed || !pollsFleet) return
+            try {
+                val reply = requestTo(pc.id, "GET", "/api/state", readTimeoutMs = 2500)
+                reply.body.use { stream ->
+                    if (reply.code !in 200..299) {
+                        health[pc.id] = Health(online = false)
+                        return@use
+                    }
+                    val text = stream.bufferedReader().readText()
+                    val json = runCatching { JSONObject(text) }.getOrNull()
+                    val machine = json?.optJSONObject("pc")
+                    health[pc.id] = Health(
+                        online = true,
+                        cpu = machine?.optDouble("cpu")?.takeIf { !it.isNaN() },
+                        ramUsedGb = machine?.optDouble("ramUsedGb")?.takeIf { !it.isNaN() },
+                        ramTotalGb = machine?.optDouble("ramTotalGb")?.takeIf { !it.isNaN() },
+                        host = json?.optString("host")?.takeIf { it.isNotEmpty() } ?: pc.name,
+                    )
+                }
+            } catch (_: Exception) {
+                health[pc.id] = Health(online = false)
+            }
+        }
+    }
 
     /** An open stream: its [route], the [reply] and which computer answered ([computer]: the certificate it was pinned to). */
     class Stream(val route: Route, val reply: Reply, val computer: String)
@@ -437,6 +570,34 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
      */
     fun request(method: String, pathAndQuery: String, readTimeoutMs: Int = REQUEST_READ_TIMEOUT): Reply =
         request(method, pathAndQuery, null, null, readTimeoutMs)
+
+    /**
+     * Forwards a request to a specific paired computer by certificate id. Used by the multi-PC dashboard proxy.
+     * USB is used only when that computer's pin matches the USB tunnel; otherwise Wi-Fi to that pairing.
+     * Returns 404 when the id is unknown, 403 when the path is not allowed for a secondary PC and it is not primary.
+     */
+    fun requestTo(pcId: String, method: String, pathAndQuery: String, body: ByteArray? = null, contentType: String? = null,
+                  readTimeoutMs: Int = REQUEST_READ_TIMEOUT): Reply {
+        val target = synchronized(pcsLock) { pcs.firstOrNull { it.id == pcId } }
+            ?: return Reply(404, "application/json", ByteArrayInputStream("""{"error":"unknown computer"}""".toByteArray()))
+        val pathOnly = pathAndQuery.substringBefore('?')
+        val primary = activePc()?.id == pcId
+        if (!primary && !FleetRemote.allowedRemote(method, pathOnly))
+            return Reply(403, "application/json", ByteArrayInputStream("""{"error":"not allowed on secondary computer"}""".toByteArray()))
+        val usbPin = UsbKey.pin(context)
+        if (usbPin == pcId) {
+            usb(method, pathAndQuery, usbReadTimeout(readTimeoutMs), body, contentType, pin = usbPin)?.let {
+                if (primary) recordRoute(Route.USB, usbPin)
+                return it
+            }
+        }
+        wifi(method, pathAndQuery, readTimeoutMs, body, contentType, target = target)?.let {
+            if (primary) recordRoute(Route.WIFI, target.id)
+            return it
+        }
+        if (primary) recordRoute(Route.NONE)
+        return Reply(503, "application/json", ByteArrayInputStream("""{"error":"offline"}""".toByteArray()))
+    }
 
     /** A notification batch and its config check must address the same paired computer. */
     internal class NotificationTarget(val paired: Pc?, val usbPin: String?) {
@@ -913,8 +1074,12 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
 
     fun close() {
         synchronized(pcsLock) { closed = true }
+        pollsFleet = false
+        fleetTask?.cancel(false)
+        fleetTask = null
         trackpadSocket.close()
         background.shutdownNow()
+        fleetScheduler.shutdownNow()
     }
 
     fun pairedPc(): String? = activePc()?.name
@@ -1179,6 +1344,9 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
         }
         /** The paired computers' preferences. Each AgentLink reads them once, so the clipboard service watches them for changes. */
         const val PAIRING_PREFS = "pairing"
+
+        /** How often the fleet health poller asks each dashboard computer for /api/state. */
+        const val FLEET_POLL_MS = 2_500L
     }
 }
 

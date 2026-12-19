@@ -93,7 +93,7 @@ export const ROWS = 6;
 export const $ = (id) => document.getElementById(id);
 // The native bridge (window.Android) is in every frame, sandboxed widgets included, so each call carries a key that only
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
-const BRIDGE = ['battery', 'buzz', 'buzzAtStrength', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setPcLook', 'setBrightness', 'setHomeScreen', 'setOrientation',
+const BRIDGE = ['battery', 'buzz', 'buzzAtStrength', 'haptic', 'is24Hour', 'pcs', 'fleet', 'setDashboardPc', 'connectionSettings', 'selectPc', 'forgetPc', 'setPcLook', 'setBrightness', 'setHomeScreen', 'setOrientation',
   'setPinned', 'setVolumeKeys', 'graphics', 'setGraphics', 'setStandby', 'setHostLocked', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'setBluetoothMic', 'trackpad', 'trackpadDrop', 'screenVideo', 'screenVideoPlace', 'screenVideoStop', 'clipboardText', 'setClipboardText', 'postClipboard', 'canWake', 'wakePc', 'openBridge', 'openPhoneMedia', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneMediaPlayers', 'phoneMediaPlayerIcon', 'selectPhoneMediaPlayer', 'openPhoneMediaPlayer', 'setPhoneMediaPlayerOrder', 'phoneQueue', 'phoneQueuePlay', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms', 'setTorch',
   'phoneApps', 'launchApp', 'updateApp', 'postHaVoice', 'cancelHaVoice', 'speakHaVoice', 'stopHaVoice', 'systemTheme', 'pluginRecovery'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
@@ -195,7 +195,7 @@ const evOffer = (e) => {          // one event from the stream or a state answer
 export let pushVersion = null;
 
 /** Latest data from the agent and the web; widgets read from here. */
-export const D = { state: null, quotas: null, llamaswap: null, work: null, procs: null, procsApp: null, push: {}, weather: null, calendar: null, notes: store.get('notes', []) };
+export const D = { state: null, quotas: null, llamaswap: null, work: null, procs: null, procsApp: null, push: {}, weather: null, calendar: null, notes: store.get('notes', []), fleet: {} };
 
 export const HIST = 90;
 export const hist = { cpu: [], gpu: [], ram: [], swap: [], vram: [], down: [], up: [], ping: [], gputemp: [], cputemp: [], hotspot: [], gpupower: [], gpuclock: [], cpupower: [], pcbattery: [], cpuclock: [], cpuclockavg: [] };
@@ -225,7 +225,7 @@ export async function safeFetch(url, opts = {}) {
   }
 }
 
-export async function api(path, method = 'GET', timeout = 2500) {
+export async function api(path, method = 'GET', timeout = 2500, computer = null) {
   const ctl = new AbortController();
   // The deadline rejects the caller itself instead of only aborting the request. Aborting is not enough: a body
   // that started arriving can leave the read pending after the signal fires, and a caller waiting on it never
@@ -241,8 +241,11 @@ export async function api(path, method = 'GET', timeout = 2500) {
     const work = (async () => {
       // the app's bridge waits as long as this call does (X-PhoneBox-Timeout), not its own 4 s (#720)
       // The same stalled code cache lookup affects fetch. Never extend the lifetime of a control action.
+      // X-PhoneBox-Computer routes a GET to another paired agent for multi-PC fleet widgets.
+      const headers = { ...PANEL_HEADERS, 'X-PhoneBox-Timeout': String(timeout) };
+      if (computer) headers['X-PhoneBox-Computer'] = computer;
       const r = await fetch(API + path, { method, keepalive: !!window.__pbRecovered && method === 'GET',
-        signal: ctl.signal, cache: 'no-store', headers: { ...PANEL_HEADERS, 'X-PhoneBox-Timeout': String(timeout) } });
+        signal: ctl.signal, cache: 'no-store', headers });
       if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
       const ct = r.headers.get('content-type') || '';
       // Awaited on purpose: the timer is cleared in finally, so returning the promise unawaited let a response that
@@ -4153,12 +4156,13 @@ window.openOverview = openOverview;
 
 /**
  * Several paired computers: switch between them here, in a row of their own (a USB cable always wins). Holding one
- * picks its icon and colour, which this phone keeps for each computer it is paired with (#340).
+ * picks its icon and colour (#340). A small dash control toggles multi-PC dashboard membership (live fleet widgets).
  */
 function renderOverviewPcs() {
   const row = $('ovPcs'), pcs = pairedPcs();
   row.hidden = pcs.length < 2;
   row.replaceChildren(...(row.hidden ? [] : pcs.map((pc) => {
+    const wrap = h('div', 'ov-pc-wrap');
     const b = pcButton(pc);
     let timer = 0, held = false, down = false;
     if (!PREVIEW && bridge?.setPcLook) {
@@ -4178,13 +4182,26 @@ function renderOverviewPcs() {
       });
     }
     b.addEventListener('click', (e) => { e.stopPropagation(); if (held) held = false; else switchPc(pc); });
-    return b;
+    wrap.append(b);
+    if (!PREVIEW && bridge?.setDashboardPc) {
+      const dash = h('button', 'ov-pc-dash' + (pc.dashboard ? ' on' : ''), tp('Fleet'));
+      dash.setAttribute('aria-pressed', String(!!pc.dashboard));
+      dash.setAttribute('aria-label', t('panel.fleet.toggle', { name: pc.name || t('panel.computer') }));
+      dash.title = t('panel.fleet.toggleHint');
+      dash.addEventListener('click', (e) => {
+        e.stopPropagation();
+        haptic();
+        toggleDashboardPc(pc);
+      });
+      wrap.append(dash);
+    }
+    return wrap;
   })));
 }
 
 /** A computer's button: the icon picked on this phone (else a monitor) and its name; a picked colour replaces the accent. */
 function pcButton(pc) {
-  const b = h('button', 'ov-pc' + (pc.active ? ' on' : ''), pc.icon ? emo(pc.icon, 'm') : icon('monitor', 'm'), pc.name || t('panel.computer'));
+  const b = h('button', 'ov-pc' + (pc.active ? ' on' : '') + (pc.dashboard ? ' dash' : ''), pc.icon ? emo(pc.icon, 'm') : icon('monitor', 'm'), pc.name || t('panel.computer'));
   b.dataset.id = pc.id;
   if (/^#[0-9a-f]{6}$/i.test(pc.color || '')) {
     b.style.setProperty('--ambient', [1, 3, 5].map((i) => parseInt(pc.color.slice(i, i + 2), 16)).join(', '));
@@ -4205,7 +4222,10 @@ function editPcLook(pc, done) {
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-modal', 'true');
   // focus goes back to the computer's button, which renderOverviewPcs has replaced by then
-  const close = () => { back.remove(); pcLookClose = null; done?.(); [...$('ovPcs').children].find((b) => b.dataset.id === pc.id)?.focus(); };
+  const close = () => {
+    back.remove(); pcLookClose = null; done?.();
+    [...$('ovPcs').querySelectorAll('.ov-pc')].find((b) => b.dataset.id === pc.id)?.focus();
+  };
   const render = (row = 0) => {
     const now = pairedPcs().find((p) => p.id === pc.id) || pc;
     const choice = (label, on, kids, save) => {
@@ -4235,10 +4255,48 @@ function editPcLook(pc, done) {
   pcLookClose = close;
 }
 
-/** The computers this phone is paired with over Wi-Fi: [{ id, name, active, icon?, color? }] (empty outside the app). */
+/** The computers this phone is paired with over Wi-Fi: [{ id, name, active, dashboard?, online?, cpu?, … }] (empty outside the app). */
 export function pairedPcs() {
   try { return bridge?.pcs ? JSON.parse(bridge.pcs()) : []; } catch (_) { return []; }
 }
+
+/** Refresh D.fleet from the native health cache (and merge online/cpu onto paired list consumers). */
+export function refreshFleet() {
+  try {
+    if (bridge?.fleet) D.fleet = JSON.parse(bridge.fleet()) || {};
+  } catch (_) { D.fleet = D.fleet || {}; }
+  const fromPcs = {};
+  for (const pc of pairedPcs()) {
+    if (!pc.dashboard) continue;
+    fromPcs[pc.id] = {
+      online: pc.online === true,
+      cpu: pc.cpu,
+      ramUsedGb: pc.ramUsedGb,
+      ramTotalGb: pc.ramTotalGb,
+      host: pc.host || pc.name,
+      name: pc.name,
+      active: !!pc.active,
+      icon: pc.icon,
+      color: pc.color,
+    };
+    if (D.fleet[pc.id]) Object.assign(fromPcs[pc.id], D.fleet[pc.id], { name: pc.name, active: !!pc.active, icon: pc.icon, color: pc.color });
+  }
+  D.fleet = fromPcs;
+  return D.fleet;
+}
+
+/** Include or remove a paired computer from the multi-PC live dashboard. */
+export function toggleDashboardPc(pc) {
+  if (!pc || !bridge?.setDashboardPc) return;
+  const on = !pc.dashboard;
+  if (!bridge.setDashboardPc(pc.id, on)) return;
+  toast(on ? t('panel.fleet.added', { name: pc.name || t('panel.computer') })
+    : t('panel.fleet.removed', { name: pc.name || t('panel.computer') }));
+  refreshFleet();
+  renderOverviewPcs();
+  emit('fleet');
+}
+
 /** Makes another paired computer the one used over Wi-Fi; the app then reloads the panel from it. */
 export function switchPc(pc) {
   if (!pc || pc.active || !bridge?.selectPc) return;
@@ -5871,6 +5929,12 @@ setInterval(() => { if (online && !idle() && anyNeeds('work') && !streaming()) l
 setInterval(() => { if (idle()) return; if (online && pageOf('procs')) loadProcs(); if (online && sheet) loadSheet(); }, 2000);
 setInterval(() => { if (online && !idle()) loadConfig(); }, 60_000);
 setInterval(watchMedia, 5000);
+// Multi-PC fleet: pull native health cache into D.fleet for pcfleet / pcremote widgets
+setInterval(() => {
+  if (idle() || !bridge || !anyNeeds('fleet')) return;
+  refreshFleet();
+  emit('fleet');
+}, 2500);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && lastHour12 !== null && hour12() !== lastHour12) {
     buildLayout();
